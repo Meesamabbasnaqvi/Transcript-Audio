@@ -1,4 +1,4 @@
-import { KeyRound, X } from "lucide-react";
+import { X } from "lucide-react";
 import type { GeminiSettings } from "../types";
 
 interface SettingsModalProps {
@@ -29,17 +29,16 @@ export function SettingsModal({
   const isKnownOption = MODEL_OPTIONS.includes(settings.model);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[1px]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4">
       <div className="card w-full max-w-lg p-6">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-5 w-5 text-accent" />
-            <h2 className="text-lg font-semibold">Gemini & Transcription Settings</h2>
-          </div>
+        <div className="mb-4 flex items-center justify-between border-b border-line pb-3">
+          <h2 className="font-serif text-base font-semibold text-ink">
+            Gemini &amp; Transcription Settings
+          </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-muted hover:bg-canvas hover:text-ink"
+            className="rounded-md p-1 text-muted hover:bg-canvas hover:text-ink"
             aria-label="Close settings"
           >
             <X className="h-4 w-4" />

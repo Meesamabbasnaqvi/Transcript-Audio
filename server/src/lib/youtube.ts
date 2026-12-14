@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -8,6 +9,7 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const YT_HELPER_PATH = path.resolve(__dirname, "../../scripts/yt_helper.py");
+const VENV_PYTHON_PATH = path.resolve(__dirname, "../../.venv/bin/python");
 
 export interface YouTubeInspectResult {
   hasCaptions: boolean;
@@ -241,7 +243,8 @@ export function formatScenesAsText(scenes: Scene[]): string {
 }
 
 async function runPythonHelper<T>(args: string[]): Promise<T> {
-  const pythonBin = process.env.PYTHON_BIN || "python";
+  const pythonBin =
+    process.env.PYTHON_BIN || (fs.existsSync(VENV_PYTHON_PATH) ? VENV_PYTHON_PATH : "python");
   try {
     const { stdout } = await execFileAsync(pythonBin, [YT_HELPER_PATH, ...args], {
       maxBuffer: 25 * 1024 * 1024,

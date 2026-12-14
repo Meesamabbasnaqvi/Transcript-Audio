@@ -90,19 +90,19 @@ export function SceneList({ scenes, onChange, allowSelection = true }: SceneList
               allowSelection && !scene.included ? "opacity-55" : "opacity-100"
             }`}
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-canvas/70 px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-canvas px-4 py-2.5">
               <div className="flex min-w-0 flex-1 items-center gap-2.5">
                 {allowSelection && (
                   <button
                     type="button"
                     onClick={() => toggleInclude(scene.id)}
-                    className="shrink-0 text-accent hover:text-accent-hover"
+                    className="shrink-0 text-ink hover:text-muted"
                     title={scene.included ? "Discard this scene" : "Keep this scene"}
                   >
                     {scene.included ? (
-                      <CheckSquare className="h-5 w-5" />
+                      <CheckSquare className="h-4 w-4" />
                     ) : (
-                      <Square className="h-5 w-5 text-subtle" />
+                      <Square className="h-4 w-4 text-subtle" />
                     )}
                   </button>
                 )}
@@ -131,20 +131,20 @@ export function SceneList({ scenes, onChange, allowSelection = true }: SceneList
                 ) : (
                   <h3
                     dir="auto"
-                    className="truncate font-serif text-base font-semibold text-ink"
+                    className="truncate font-serif text-sm font-semibold text-ink"
                   >
                     {scene.title}
                   </h3>
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 {allowSelection && (
                   <span
-                    className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                    className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
                       scene.included
-                        ? "bg-emerald-50 text-success"
-                        : "bg-zinc-100 text-muted line-through"
+                        ? "border-emerald-200 bg-emerald-50 text-success"
+                        : "border-line bg-surface text-muted line-through"
                     }`}
                   >
                     {scene.included ? "Kept" : "Discarded"}
@@ -155,7 +155,7 @@ export function SceneList({ scenes, onChange, allowSelection = true }: SceneList
                   type="button"
                   onClick={() => setEditingSceneId(isEditing ? null : scene.id)}
                   className={`btn-ghost px-2.5 py-1 text-xs ${
-                    isEditing ? "border-accent bg-accent-soft text-accent" : ""
+                    isEditing ? "border-ink bg-accent-soft text-ink" : ""
                   }`}
                 >
                   <Edit3 className="h-3.5 w-3.5" />

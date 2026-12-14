@@ -3,13 +3,25 @@ import cors from "cors";
 import express from "express";
 import { createApiRouter } from "./routes/api.js";
 
+function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
 export function createApp() {
   const app = express();
-  const clientOrigin = process.env.CLIENT_URL || "http://localhost:5173";
+  const configuredOrigins = (process.env.CLIENT_URL || "http://localhost:5173")
+    .split(",")
+    .map(normalizeOrigin)
+    .filter(Boolean);
 
   app.use(
     cors({
-      origin: [clientOrigin, "http://127.0.0.1:5173"],
+      origin: [...configuredOrigins, "http://127.0.0.1:5173"],
     })
   );
   app.use(express.json({ limit: "10mb" }));
