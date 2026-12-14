@@ -1,0 +1,13 @@
+{
+  "name": "transcript-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "YouTube & Audio Transcript Studio (YouTube Captions + Gemini Audio + Hinglish + Scene Analysis)",
+  "scripts": {
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "test": "npm test --prefix server",
+    "typecheck": "npm run typecheck --prefix server && npm run build --prefix client",
+    "build": "npm run build --prefix server && npm run build --prefix client"
+  }
+}

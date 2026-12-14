@@ -1,0 +1,7 @@
+node_modules
+dist
+.env
+*.tsbuildinfo
+.vite
+tmp
+__pycache__
