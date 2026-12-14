@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import redirect_stdout
 import json
-import sys
+import os
 from pathlib import Path
+import sys
+import tempfile
 from typing import Any
 
 import yt_dlp
 
 
 class _QuietLogger:
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
     def debug(self, msg: str) -> None:
         pass
 
@@ -19,7 +25,7 @@ class _QuietLogger:
         pass
 
     def warning(self, msg: str) -> None:
-        pass
+        self.warnings.append(msg)
 
     def error(self, msg: str) -> None:
         sys.stderr.write(f"{msg}\n")
@@ -27,9 +33,93 @@ class _QuietLogger:
 
 PREFERRED_LANGS = ("ur", "hi", "en", "ar")
 PREFERRED_EXTS = ("json3", "vtt", "srv3", "ttml")
+CLIENT_STRATEGIES: tuple[list[str] | None, ...] = (
+    None,
+    ["tv", "mweb", "android_vr"],
+    ["android_vr", "ios", "web"],
+)
 
 
-def _pick_track(tracks_by_lang: dict[str, list[dict[str, Any]]], video_lang: str | None) -> tuple[str, dict[str, Any]] | None:
+def _resolve_cookiefile() -> tuple[str | None, str | None]:
+    """Return (cookiefile_path, temp_path_to_cleanup) from env if configured."""
+    file_env = os.environ.get("YOUTUBE_COOKIES_FILE", "").strip()
+    if file_env and Path(file_env).exists():
+        return file_env, None
+
+    raw_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    b64_cookies = os.environ.get("YOUTUBE_COOKIES_BASE64", "").strip()
+    if not raw_cookies and b64_cookies:
+        raw_cookies = base64.b64decode(b64_cookies).decode("utf-8")
+
+    if not raw_cookies:
+        return None, None
+
+    fd, tmp_path = tempfile.mkstemp(prefix="yt-cookies-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(raw_cookies)
+    return tmp_path, tmp_path
+
+
+def _base_ydl_opts(
+    logger: _QuietLogger,
+    cookiefile: str | None,
+    player_clients: list[str] | None,
+) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "logger": logger,
+        "noplaylist": True,
+        "js_runtimes": {"node": {}, "deno": {}},
+        "remote_components": {"ejs:github"},
+    }
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    if player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
+    return opts
+
+
+def _extract_with_fallbacks(
+    url: str,
+    build_opts: Any,
+    download: bool,
+) -> tuple[yt_dlp.YoutubeDL, dict[str, Any]]:
+    cookiefile, tmp_cookie = _resolve_cookiefile()
+    last_exc: Exception | None = None
+    last_warnings: list[str] = []
+
+    try:
+        for clients in CLIENT_STRATEGIES:
+            logger = _QuietLogger()
+            opts = _base_ydl_opts(logger, cookiefile, clients)
+            opts.update(build_opts)
+            try:
+                ydl = yt_dlp.YoutubeDL(opts)
+                info = ydl.extract_info(url, download=download)
+                return ydl, info
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                last_warnings = logger.warnings
+                continue
+
+        detail = str(last_exc) if last_exc else "YouTube extraction failed"
+        relevant_warnings = [w for w in last_warnings if "ffmpeg not found" not in w.lower()]
+        if relevant_warnings:
+            detail = f"{detail} ({relevant_warnings[-1]})"
+        raise RuntimeError(detail)
+    finally:
+        if tmp_cookie and Path(tmp_cookie).exists():
+            try:
+                Path(tmp_cookie).unlink()
+            except OSError:
+                pass
+
+
+def _pick_track(
+    tracks_by_lang: dict[str, list[dict[str, Any]]], video_lang: str | None
+) -> tuple[str, dict[str, Any]] | None:
     if not tracks_by_lang:
         return None
 
@@ -59,16 +149,8 @@ def _pick_track(tracks_by_lang: dict[str, list[dict[str, Any]]], video_lang: str
 
 
 def inspect_video(url: str) -> dict[str, Any]:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "logger": _QuietLogger(),
-        "skip_download": True,
-        "noplaylist": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    ydl, info = _extract_with_fallbacks(url, {"skip_download": True}, download=False)
+    with ydl:
         video_id = info.get("id", "")
         title = info.get("title") or f"YouTube Video {video_id}"
         duration = int(info.get("duration") or 0)
@@ -116,17 +198,15 @@ def download_audio(url: str, out_dir: str) -> dict[str, Any]:
     target_dir.mkdir(parents=True, exist_ok=True)
     out_tmpl = str(target_dir / "audio.%(ext)s")
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "logger": _QuietLogger(),
-        "noplaylist": True,
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "outtmpl": out_tmpl,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    ydl, info = _extract_with_fallbacks(
+        url,
+        {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": out_tmpl,
+        },
+        download=True,
+    )
+    with ydl:
         prepared = ydl.prepare_filename(info)
 
     audio_path = Path(prepared)
