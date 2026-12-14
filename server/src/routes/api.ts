@@ -10,6 +10,7 @@ import {
   hasGeminiKey,
   structureCaptionsWithGemini,
   transcribeAudioWithGemini,
+  transcribeYouTubeUrlWithGemini,
 } from "../lib/gemini.js";
 import { getSampleTranscript } from "../lib/sampleData.js";
 import {
@@ -67,6 +68,21 @@ const parseTextSchema = z.object({
   text: z.string().min(1, "Transcript text is required"),
 });
 
+async function fetchYouTubeOEmbedTitle(videoId: string): Promise<string | null> {
+  try {
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { title?: string };
+    return data.title?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export function createApiRouter(): Router {
   const router = Router();
 
@@ -116,11 +132,19 @@ export function createApiRouter(): Router {
       return;
     }
 
+    const canonicalWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
     let tmpDir: string | null = null;
     try {
-      const inspected = await inspectYouTubeVideo(url);
+      let inspected: Awaited<ReturnType<typeof inspectYouTubeVideo>> | null = null;
+      let ytInspectError: unknown = null;
 
-      if (inspected.hasCaptions && inspected.captionPayload) {
+      try {
+        inspected = await inspectYouTubeVideo(url);
+      } catch (err) {
+        ytInspectError = err;
+      }
+
+      if (inspected?.hasCaptions && inspected.captionPayload) {
         const captionLines = parseCaptionPayload(inspected.captionPayload, inspected.captionFormat);
         if (captionLines.length > 0) {
           let scenes = splitLinesIntoScenes(captionLines, inspected.title);
@@ -160,27 +184,46 @@ export function createApiRouter(): Router {
       }
 
       if (!hasGeminiKey(apiKey)) {
-        res.status(400).json({
-          error:
-            "This video has no YouTube captions. Please configure GEMINI_API_KEY in server/.env or Settings to transcribe the audio.",
-        });
+        const message = ytInspectError
+          ? "YouTube blocked unauthenticated caption lookup from this server. Add your Gemini API key in Settings (or GEMINI_API_KEY on Render) to transcribe YouTube videos directly without cookies."
+          : "This video has no YouTube captions. Please configure GEMINI_API_KEY in server/.env or Settings to transcribe the audio.";
+        res.status(400).json({ error: message });
         return;
       }
 
-      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ts-audio-"));
-      const downloaded = await downloadYouTubeAudio(url, tmpDir);
-      const result = await transcribeAudioWithGemini(
-        downloaded.path,
-        downloaded.mimeType,
-        downloaded.title || inspected.title,
-        { apiKey, model, languageHint }
-      );
+      const fallbackTitle =
+        inspected?.title || (await fetchYouTubeOEmbedTitle(videoId)) || `YouTube Video ${videoId}`;
+
+      let downloaded: Awaited<ReturnType<typeof downloadYouTubeAudio>> | null = null;
+      if (!ytInspectError) {
+        try {
+          tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ts-audio-"));
+          downloaded = await downloadYouTubeAudio(url, tmpDir);
+        } catch {
+          // Fall back to Gemini's direct YouTube URL handling when yt-dlp download is blocked
+          downloaded = null;
+        }
+      }
+
+      const result = downloaded
+        ? await transcribeAudioWithGemini(
+            downloaded.path,
+            downloaded.mimeType,
+            downloaded.title || fallbackTitle,
+            { apiKey, model, languageHint }
+          )
+        : await transcribeYouTubeUrlWithGemini(canonicalWatchUrl, fallbackTitle, {
+            apiKey,
+            model,
+            languageHint,
+          });
+      const resolvedDuration = downloaded?.durationSeconds || inspected?.durationSeconds || 0;
 
       const payload: TranscriptResponse = {
         source: "gemini_audio",
-        videoId: downloaded.videoId || videoId,
-        title: result.title || downloaded.title,
-        durationSeconds: downloaded.durationSeconds || inspected.durationSeconds,
+        videoId: inspected?.videoId || videoId,
+        title: result.title || fallbackTitle,
+        ...(resolvedDuration ? { durationSeconds: resolvedDuration } : {}),
         detectedLanguage: result.detectedLanguage,
         scenes: result.scenes,
         rawText: formatScenesAsText(result.scenes),

@@ -1,4 +1,4 @@
-import { GoogleGenAI, createPartFromUri, createUserContent } from "@google/genai";
+import { GoogleGenAI, createPartFromUri, createUserContent, type Part } from "@google/genai";
 import { z } from "zod";
 import type { AnalysisResult, Scene } from "../types.js";
 
@@ -166,6 +166,49 @@ async function waitForFileActive(ai: GoogleGenAI, fileName: string, timeoutMs = 
   throw new Error("Timed out waiting for Gemini to process uploaded audio.");
 }
 
+function buildTranscriptionPrompt(videoTitle: string, languageHint?: string): string {
+  const langHint = languageHint?.trim()
+    ? `The expected primary spoken language is: ${languageHint.trim()}.`
+    : "Detect the spoken language automatically (e.g., Urdu, Hindi, English, Arabic).";
+
+  return [
+    `You are an accurate verbatim audio transcriber.`,
+    `Transcribe the ENTIRE audio/video from start to finish without summarizing or skipping dialogue.`,
+    langHint,
+    `Video/File title context: "${videoTitle}".`,
+    `Rules:`,
+    `1. Write every spoken line in its original spoken language and native script (e.g., Urdu in Urdu script; Arabic prayers/verses in Arabic script; English in English). Do NOT translate.`,
+    `2. Group the transcript chronologically into clear, logical scenes (e.g. "منظر 1: ..." for Urdu dramas or "Scene 1: ..." / "Section 1: ...").`,
+    `3. Identify speakers consistently whenever discernible (or use "Speaker" / "Narrator"). Put brief non-verbal cues like "(laughing)" or "(instrumental music)" in stageNote.`,
+    `4. Never invent lines that were not spoken.`,
+  ].join("\n");
+}
+
+async function transcribeMediaPartWithGemini(
+  ai: GoogleGenAI,
+  model: string,
+  mediaPart: Part,
+  videoTitle: string,
+  languageHint?: string
+): Promise<{ title: string; detectedLanguage: string; scenes: Scene[] }> {
+  const prompt = buildTranscriptionPrompt(videoTitle, languageHint);
+  const response = await ai.models.generateContent({
+    model,
+    contents: createUserContent([mediaPart, prompt]),
+    config: {
+      responseMimeType: "application/json",
+      responseJsonSchema: transcriptJsonSchema,
+    },
+  });
+
+  const parsed = parseJsonResponse(response.text, rawSceneSchema);
+  return {
+    title: parsed.title?.trim() || videoTitle,
+    detectedLanguage: parsed.detectedLanguage,
+    scenes: normalizeScenes(parsed.scenes),
+  };
+}
+
 export async function transcribeAudioWithGemini(
   filePath: string,
   mimeType: string,
@@ -190,41 +233,38 @@ export async function transcribeAudioWithGemini(
       throw new Error("Gemini active file missing URI.");
     }
 
-    const langHint = options?.languageHint?.trim()
-      ? `The expected primary spoken language is: ${options.languageHint.trim()}.`
-      : "Detect the spoken language automatically (e.g., Urdu, Hindi, English, Arabic).";
-
-    const prompt = [
-      `You are an accurate verbatim audio transcriber.`,
-      `Transcribe the ENTIRE audio from start to finish without summarizing or skipping dialogue.`,
-      langHint,
-      `Video/File title context: "${videoTitle}".`,
-      `Rules:`,
-      `1. Write every spoken line in its original spoken language and native script (e.g., Urdu in Urdu script; Arabic prayers/verses in Arabic script; English in English). Do NOT translate.`,
-      `2. Group the transcript chronologically into clear, logical scenes (e.g. "منظر 1: ..." for Urdu dramas or "Scene 1: ..." / "Section 1: ...").`,
-      `3. Identify speakers consistently whenever discernible (or use "Speaker" / "Narrator"). Put brief non-verbal cues like "(laughing)" or "(instrumental music)" in stageNote.`,
-      `4. Never invent lines that were not spoken.`,
-    ].join("\n");
-
-    const response = await ai.models.generateContent({
+    return await transcribeMediaPartWithGemini(
+      ai,
       model,
-      contents: createUserContent([createPartFromUri(ready.uri, ready.mimeType || mimeType), prompt]),
-      config: {
-        responseMimeType: "application/json",
-        responseJsonSchema: transcriptJsonSchema,
-      },
-    });
-
-    const parsed = parseJsonResponse(response.text, rawSceneSchema);
-    return {
-      title: parsed.title?.trim() || videoTitle,
-      detectedLanguage: parsed.detectedLanguage,
-      scenes: normalizeScenes(parsed.scenes),
-    };
+      createPartFromUri(ready.uri, ready.mimeType || mimeType),
+      videoTitle,
+      options?.languageHint
+    );
   } catch (err) {
     throw normalizeGeminiError(err);
   } finally {
     await ai.files.delete({ name: uploaded.name }).catch(() => undefined);
+  }
+}
+
+export async function transcribeYouTubeUrlWithGemini(
+  youtubeUrl: string,
+  videoTitle: string,
+  options?: GeminiOptions
+): Promise<{ title: string; detectedLanguage: string; scenes: Scene[] }> {
+  const { apiKey, model } = resolveGeminiConfig(options);
+  const ai = new GoogleGenAI({ apiKey });
+
+  try {
+    return await transcribeMediaPartWithGemini(
+      ai,
+      model,
+      createPartFromUri(youtubeUrl, "video/mp4"),
+      videoTitle,
+      options?.languageHint
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
   }
 }
 
