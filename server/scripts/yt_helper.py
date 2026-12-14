@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 from typing import Any
+from urllib.parse import urlparse
 
 import yt_dlp
 
@@ -168,6 +169,11 @@ def inspect_video(url: str) -> dict[str, Any]:
         if chosen:
             lang, fmt = chosen
             caption_url = fmt["url"]
+            parsed_caption = urlparse(caption_url)
+            if parsed_caption.scheme != "https" or not parsed_caption.netloc.endswith(
+                ("youtube.com", "googlevideo.com")
+            ):
+                raise ValueError("Unexpected caption URL origin")
             ext = fmt.get("ext", "vtt")
             raw_caption = ydl.urlopen(caption_url).read().decode("utf-8", errors="replace")
             return {

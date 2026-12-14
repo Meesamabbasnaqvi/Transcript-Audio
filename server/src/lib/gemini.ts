@@ -108,11 +108,27 @@ const analysisJsonSchema = {
   required: ["characters", "sceneSummaries", "overallSummary"],
 };
 
+export type ApiErrorCode = "AI_KEY_REQUIRED" | "AI_HIGH_DEMAND" | "AI_ISSUE";
+
+export class GeminiServiceError extends Error {
+  readonly code: ApiErrorCode;
+  readonly status: number;
+
+  constructor(message: string, code: ApiErrorCode, status = 502) {
+    super(message);
+    this.name = "GeminiServiceError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
 export function resolveGeminiConfig(options?: GeminiOptions): { apiKey: string; model: string } {
   const apiKey = (options?.apiKey || process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) {
-    throw new Error(
-      "Missing Gemini API key. Add GEMINI_API_KEY in server/.env or paste your key in Settings."
+    throw new GeminiServiceError(
+      "Missing Gemini API key. Add GEMINI_API_KEY in server/.env or paste your key in Settings.",
+      "AI_KEY_REQUIRED",
+      400
     );
   }
   const model = (options?.model || process.env.GEMINI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
@@ -166,16 +182,22 @@ async function waitForFileActive(ai: GoogleGenAI, fileName: string, timeoutMs = 
   throw new Error("Timed out waiting for Gemini to process uploaded audio.");
 }
 
+function sanitizePromptField(value: string, maxLength = 200): string {
+  return value.replace(/[\r\n\t]+/g, " ").trim().slice(0, maxLength);
+}
+
 function buildTranscriptionPrompt(videoTitle: string, languageHint?: string): string {
-  const langHint = languageHint?.trim()
-    ? `The expected primary spoken language is: ${languageHint.trim()}.`
+  const safeTitle = sanitizePromptField(videoTitle || "Transcript", 200);
+  const safeHint = languageHint ? sanitizePromptField(languageHint, 80) : "";
+  const langHint = safeHint
+    ? `The expected primary spoken language is: ${safeHint}.`
     : "Detect the spoken language automatically (e.g., Urdu, Hindi, English, Arabic).";
 
   return [
     `You are an accurate verbatim audio transcriber.`,
     `Transcribe the ENTIRE audio/video from start to finish without summarizing or skipping dialogue.`,
     langHint,
-    `Video/File title context: "${videoTitle}".`,
+    `Video/File title context: "${safeTitle}".`,
     `Rules:`,
     `1. Write every spoken line in its original spoken language and native script (e.g., Urdu in Urdu script; Arabic prayers/verses in Arabic script; English in English). Do NOT translate.`,
     `2. Group the transcript chronologically into clear, logical scenes (e.g. "منظر 1: ..." for Urdu dramas or "Scene 1: ..." / "Section 1: ...").`,
@@ -268,15 +290,46 @@ export async function transcribeYouTubeUrlWithGemini(
   }
 }
 
-function normalizeGeminiError(err: unknown): Error {
+function normalizeGeminiError(err: unknown): GeminiServiceError {
+  if (err instanceof GeminiServiceError) return err;
   const raw = err instanceof Error ? err.message : String(err);
+  let message = raw;
+  let status = 502;
+
   try {
-    const parsed = JSON.parse(raw) as { error?: { message?: string } };
-    if (parsed.error?.message) return new Error(parsed.error.message);
+    const parsed = JSON.parse(raw) as { error?: { message?: string; code?: number } };
+    if (parsed.error?.message) message = parsed.error.message;
+    if (typeof parsed.error?.code === "number") status = parsed.error.code;
   } catch {
     // not raw JSON
   }
-  return err instanceof Error ? err : new Error(raw);
+
+  const lower = message.toLowerCase();
+  const isKeyIssue =
+    status === 401 ||
+    status === 403 ||
+    lower.includes("api key") ||
+    lower.includes("api_key") ||
+    lower.includes("permission denied");
+  const isHighDemand =
+    status === 503 ||
+    lower.includes("high demand") ||
+    lower.includes("spikes in demand") ||
+    lower.includes("overloaded") ||
+    lower.includes("currently unavailable");
+  const isQuota = status === 429 || lower.includes("quota") || lower.includes("rate limit");
+
+  const code: ApiErrorCode = isKeyIssue
+    ? "AI_KEY_REQUIRED"
+    : isHighDemand
+      ? "AI_HIGH_DEMAND"
+      : "AI_ISSUE";
+
+  return new GeminiServiceError(
+    message,
+    code,
+    isQuota ? 429 : isHighDemand ? 503 : isKeyIssue ? 401 : status >= 400 && status < 600 ? status : 502
+  );
 }
 
 export async function structureCaptionsWithGemini(
@@ -288,31 +341,39 @@ export async function structureCaptionsWithGemini(
   const { apiKey, model } = resolveGeminiConfig(options);
   const ai = new GoogleGenAI({ apiKey });
 
+  const safeTitle = sanitizePromptField(videoTitle || "Transcript", 200);
+  const safeLang = sanitizePromptField(captionLang || "Unknown", 40);
+
   const prompt = [
-    `Organize these raw YouTube caption lines for "${videoTitle}" (caption language: ${captionLang}) into clean, readable scenes and paragraphs.`,
+    `Organize these raw YouTube caption lines for "${safeTitle}" (caption language: ${safeLang}) into clean, readable scenes and paragraphs.`,
     `Do NOT translate, omit, or invent content—preserve the exact original words and language.`,
     `Raw captions:`,
     rawLines.join("\n"),
   ].join("\n\n");
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseJsonSchema: transcriptJsonSchema,
-    },
-  });
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseJsonSchema: transcriptJsonSchema,
+      },
+    });
 
-  const parsed = parseJsonResponse(response.text, rawSceneSchema);
-  return {
-    detectedLanguage: parsed.detectedLanguage || captionLang,
-    scenes: normalizeScenes(parsed.scenes),
-  };
+    const parsed = parseJsonResponse(response.text, rawSceneSchema);
+    return {
+      detectedLanguage: parsed.detectedLanguage || captionLang,
+      scenes: normalizeScenes(parsed.scenes),
+    };
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
-export async function convertToHinglishWithGemini(
+async function transformScenesWithGemini(
   scenes: Scene[],
+  instructions: string[],
   options?: GeminiOptions
 ): Promise<Scene[]> {
   const { apiKey, model } = resolveGeminiConfig(options);
@@ -327,27 +388,53 @@ export async function convertToHinglishWithGemini(
     })),
   }));
 
-  const prompt = [
-    `Transliterate the following scenes and dialogue verbatim into clear, natural Hinglish (Roman Urdu / Roman Hindi script in Latin letters).`,
-    `Rules:`,
-    `1. Keep the EXACT same number of scenes and lines in the same order.`,
-    `2. Transliterate scene titles (e.g., "منظر 1:" -> "Manzar 1:"), speaker names, stage notes, Urdu/Hindi dialogue, and Arabic prayers/verses into natural Roman script.`,
-    `3. Do NOT translate to English and do NOT summarize or drop any lines.`,
-    `Input JSON:`,
-    JSON.stringify({ scenes: payload }),
-  ].join("\n\n");
+  const prompt = [...instructions, `Input JSON:`, JSON.stringify({ scenes: payload })].join("\n\n");
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseJsonSchema: transcriptJsonSchema,
-    },
-  });
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseJsonSchema: transcriptJsonSchema,
+      },
+    });
 
-  const parsed = parseJsonResponse(response.text, rawSceneSchema);
-  return normalizeScenes(parsed.scenes, scenes);
+    const parsed = parseJsonResponse(response.text, rawSceneSchema);
+    return normalizeScenes(parsed.scenes, scenes);
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
+}
+
+export async function convertToHinglishWithGemini(
+  scenes: Scene[],
+  options?: GeminiOptions
+): Promise<Scene[]> {
+  return transformScenesWithGemini(
+    scenes,
+    [
+      `Transliterate the following scenes and dialogue verbatim into clear, natural Hinglish (Roman Urdu / Roman Hindi script in Latin letters).`,
+      `Rules:\n1. Keep the EXACT same number of scenes and lines in the same order.\n2. Transliterate scene titles (e.g., "منظر 1:" -> "Manzar 1:"), speaker names, stage notes, Urdu/Hindi dialogue, and Arabic prayers/verses into natural Roman script.\n3. Do NOT translate to English and do NOT summarize or drop any lines.`,
+    ],
+    options
+  );
+}
+
+export async function translateScenesWithGemini(
+  scenes: Scene[],
+  targetLanguage: string,
+  options?: GeminiOptions
+): Promise<Scene[]> {
+  const cleanTarget = sanitizePromptField(targetLanguage, 60) || "English";
+  return transformScenesWithGemini(
+    scenes,
+    [
+      `Translate the following scenes and dialogue accurately into ${cleanTarget}.`,
+      `Rules:\n1. Keep the EXACT same number of scenes and lines in the same order.\n2. Translate scene titles, stage notes, and dialogue naturally into ${cleanTarget} while keeping speaker names recognizable.\n3. Do NOT summarize, censor, or skip any lines.`,
+    ],
+    options
+  );
 }
 
 export async function analyzeScenesWithGemini(
@@ -372,8 +459,10 @@ export async function analyzeScenesWithGemini(
     }),
   }));
 
+  const safeTitle = sanitizePromptField(title || "Transcript", 200);
+
   const prompt = [
-    `Analyze ONLY the kept scenes provided below for "${title}".`,
+    `Analyze ONLY the kept scenes provided below for "${safeTitle}".`,
     `CRITICAL RULE: Some scenes from the original work may have been discarded by the user. Do NOT mention characters, events, or subplots that do not appear in these provided scenes.`,
     `Return clear, accurate English descriptions for:`,
     `1. characters: every character who appears or is directly active in the kept scenes, with their name, role, and a concise description of what they do in these kept scenes.`,
@@ -383,19 +472,23 @@ export async function analyzeScenesWithGemini(
     JSON.stringify(compactInput),
   ].join("\n\n");
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseJsonSchema: analysisJsonSchema,
-    },
-  });
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseJsonSchema: analysisJsonSchema,
+      },
+    });
 
-  const parsed = parseJsonResponse(response.text, analysisSchema);
-  return {
-    ...parsed,
-    includedSceneCount: keptScenes.length,
-    totalSceneCount: allScenes.length,
-  };
+    const parsed = parseJsonResponse(response.text, analysisSchema);
+    return {
+      ...parsed,
+      includedSceneCount: keptScenes.length,
+      totalSceneCount: allScenes.length,
+    };
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }

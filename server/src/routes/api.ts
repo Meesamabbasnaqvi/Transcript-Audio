@@ -1,16 +1,18 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Router } from "express";
+import { Router, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import {
+  GeminiServiceError,
   analyzeScenesWithGemini,
   convertToHinglishWithGemini,
   hasGeminiKey,
   structureCaptionsWithGemini,
   transcribeAudioWithGemini,
   transcribeYouTubeUrlWithGemini,
+  translateScenesWithGemini,
 } from "../lib/gemini.js";
 import { getSampleTranscript } from "../lib/sampleData.js";
 import {
@@ -23,49 +25,81 @@ import {
 } from "../lib/youtube.js";
 import type { TranscriptResponse } from "../types.js";
 
+const ALLOWED_MEDIA_EXTS = new Set([
+  ".m4a",
+  ".mp3",
+  ".wav",
+  ".mp4",
+  ".webm",
+  ".ogg",
+  ".opus",
+  ".aac",
+  ".flac",
+  ".mov",
+]);
+
 const upload = multer({
   dest: path.join(os.tmpdir(), "transcript-studio-uploads"),
   limits: { fileSize: 200 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const isMediaMime = file.mimetype.startsWith("audio/") || file.mimetype.startsWith("video/");
+    if (isMediaMime || ALLOWED_MEDIA_EXTS.has(ext)) {
+      cb(null, true);
+      return;
+    }
+    cb(new Error("Unsupported media type. Please upload an audio or video file."));
+  },
 });
 
 const sceneSchema = z.object({
-  id: z.string(),
-  title: z.string(),
+  id: z.string().max(100),
+  title: z.string().max(300),
   included: z.boolean().default(true),
-  lines: z.array(
-    z.object({
-      id: z.string(),
-      speaker: z.string(),
-      stageNote: z.string().optional(),
-      text: z.string(),
-    })
-  ),
+  lines: z
+    .array(
+      z.object({
+        id: z.string().max(100),
+        speaker: z.string().max(120),
+        stageNote: z.string().max(200).optional(),
+        text: z.string().max(20_000),
+      })
+    )
+    .max(5000),
 });
 
 const transcribeUrlSchema = z.object({
-  url: z.string().min(1, "YouTube URL is required"),
-  apiKey: z.string().optional(),
-  model: z.string().optional(),
-  languageHint: z.string().optional(),
+  url: z.string().trim().min(1, "YouTube URL is required").max(500),
+  apiKey: z.string().max(300).optional(),
+  model: z.string().max(100).optional(),
+  languageHint: z.string().max(80).optional(),
 });
 
 const hinglishSchema = z.object({
-  scenes: z.array(sceneSchema).min(1, "At least one scene is required"),
+  scenes: z.array(sceneSchema).min(1, "At least one scene is required").max(500),
   onlyIncluded: z.boolean().optional(),
-  apiKey: z.string().optional(),
-  model: z.string().optional(),
+  apiKey: z.string().max(300).optional(),
+  model: z.string().max(100).optional(),
+});
+
+const translateSchema = z.object({
+  scenes: z.array(sceneSchema).min(1, "At least one scene is required").max(500),
+  targetLanguage: z.string().trim().min(1, "Target language is required").max(60),
+  onlyIncluded: z.boolean().optional(),
+  apiKey: z.string().max(300).optional(),
+  model: z.string().max(100).optional(),
 });
 
 const analyzeSchema = z.object({
-  title: z.string().optional(),
-  scenes: z.array(sceneSchema).min(1, "At least one scene is required"),
-  apiKey: z.string().optional(),
-  model: z.string().optional(),
+  title: z.string().max(300).optional(),
+  scenes: z.array(sceneSchema).min(1, "At least one scene is required").max(500),
+  apiKey: z.string().max(300).optional(),
+  model: z.string().max(100).optional(),
 });
 
 const parseTextSchema = z.object({
-  title: z.string().optional(),
-  text: z.string().min(1, "Transcript text is required"),
+  title: z.string().max(300).optional(),
+  text: z.string().min(1, "Transcript text is required").max(500_000),
 });
 
 async function fetchYouTubeOEmbedTitle(videoId: string): Promise<string | null> {
@@ -81,6 +115,21 @@ async function fetchYouTubeOEmbedTitle(videoId: string): Promise<string | null> 
   } catch {
     return null;
   }
+}
+
+function sanitizeErrorMessage(raw: string): string {
+  return raw
+    .replace(/[A-Za-z]:\\[^\s"']+/g, "[path]")
+    .replace(/\/(?:opt|tmp|home|var|usr)\/[^\s"']+/g, "[path]");
+}
+
+function sendApiError(res: Response, err: unknown, fallbackMessage: string): void {
+  if (err instanceof GeminiServiceError) {
+    res.status(err.status).json({ error: sanitizeErrorMessage(err.message), code: err.code });
+    return;
+  }
+  const message = err instanceof Error ? sanitizeErrorMessage(err.message) : fallbackMessage;
+  res.status(500).json({ error: message });
 }
 
 export function createApiRouter(): Router {
@@ -139,7 +188,7 @@ export function createApiRouter(): Router {
       let ytInspectError: unknown = null;
 
       try {
-        inspected = await inspectYouTubeVideo(url);
+        inspected = await inspectYouTubeVideo(canonicalWatchUrl);
       } catch (err) {
         ytInspectError = err;
       }
@@ -185,9 +234,9 @@ export function createApiRouter(): Router {
 
       if (!hasGeminiKey(apiKey)) {
         const message = ytInspectError
-          ? "YouTube blocked unauthenticated caption lookup from this server. Add your Gemini API key in Settings (or GEMINI_API_KEY on Render) to transcribe YouTube videos directly without cookies."
-          : "This video has no YouTube captions. Please configure GEMINI_API_KEY in server/.env or Settings to transcribe the audio.";
-        res.status(400).json({ error: message });
+          ? "YouTube caption lookup is currently restricted from this server. Add your Gemini API key in Settings to extract directly without delay."
+          : "This video has no YouTube captions. Add your Gemini API key in Settings to transcribe the audio.";
+        res.status(400).json({ error: message, code: "AI_KEY_REQUIRED" });
         return;
       }
 
@@ -198,7 +247,7 @@ export function createApiRouter(): Router {
       if (!ytInspectError) {
         try {
           tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ts-audio-"));
-          downloaded = await downloadYouTubeAudio(url, tmpDir);
+          downloaded = await downloadYouTubeAudio(canonicalWatchUrl, tmpDir);
         } catch {
           // Fall back to Gemini's direct YouTube URL handling when yt-dlp download is blocked
           downloaded = null;
@@ -230,8 +279,7 @@ export function createApiRouter(): Router {
       };
       res.json(payload);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to transcribe YouTube URL";
-      res.status(500).json({ error: message });
+      sendApiError(res, err, "Failed to transcribe YouTube URL");
     } finally {
       if (tmpDir) {
         await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -254,8 +302,8 @@ export function createApiRouter(): Router {
     try {
       if (!hasGeminiKey(apiKey)) {
         res.status(400).json({
-          error:
-            "Gemini API key is required to transcribe uploaded media. Add it in server/.env or Settings.",
+          error: "Add your Gemini API key in Settings to transcribe uploaded media.",
+          code: "AI_KEY_REQUIRED",
         });
         return;
       }
@@ -277,8 +325,7 @@ export function createApiRouter(): Router {
       };
       res.json(payload);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to transcribe uploaded file";
-      res.status(500).json({ error: message });
+      sendApiError(res, err, "Failed to transcribe uploaded file");
     } finally {
       await fs.rm(uploadedFile.path, { force: true }).catch(() => undefined);
     }
@@ -306,8 +353,37 @@ export function createApiRouter(): Router {
         rawText: formatScenesAsText(converted),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Hinglish conversion failed";
-      res.status(500).json({ error: message });
+      sendApiError(res, err, "Hinglish conversion failed");
+    }
+  });
+
+  router.post("/translate", async (req, res) => {
+    const parsed = translateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid scenes payload" });
+      return;
+    }
+
+    const { scenes, targetLanguage, onlyIncluded, apiKey, model } = parsed.data;
+    const targetScenes = onlyIncluded ? scenes.filter((s) => s.included !== false) : scenes;
+
+    if (targetScenes.length === 0) {
+      res.status(400).json({ error: "Select at least one scene to translate." });
+      return;
+    }
+
+    try {
+      const translated = await translateScenesWithGemini(targetScenes, targetLanguage, {
+        apiKey,
+        model,
+      });
+      res.json({
+        scenes: translated,
+        targetLanguage: targetLanguage.trim(),
+        rawText: formatScenesAsText(translated),
+      });
+    } catch (err) {
+      sendApiError(res, err, "Translation failed");
     }
   });
 
@@ -326,8 +402,7 @@ export function createApiRouter(): Router {
       });
       res.json(result);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Analysis failed";
-      res.status(500).json({ error: message });
+      sendApiError(res, err, "Analysis failed");
     }
   });
 

@@ -248,6 +248,7 @@ async function runPythonHelper<T>(args: string[]): Promise<T> {
   try {
     const { stdout } = await execFileAsync(pythonBin, [YT_HELPER_PATH, ...args], {
       maxBuffer: 25 * 1024 * 1024,
+      timeout: 120_000,
       encoding: "utf8",
     });
     return JSON.parse(stdout) as T;

@@ -7,21 +7,27 @@ import {
   Download,
   FileAudio,
   FileText,
+  Globe,
+  KeyRound,
   Languages,
   Loader2,
+  RefreshCw,
   Settings,
   Upload,
   Users,
+  X,
   Youtube,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   analyzeSelectedScenes,
   convertScenesToHinglish,
   fetchHealth,
   parseCustomText,
   transcribeUploadedFile,
   transcribeYouTubeUrl,
+  translateScenes,
 } from "./api";
 import { AnalysisPanel } from "./components/AnalysisPanel";
 import { SceneList } from "./components/SceneList";
@@ -41,7 +47,21 @@ import {
 } from "./utils/exportMarkdown";
 
 type InputMode = "youtube" | "upload" | "paste";
-type WorkspaceTab = "transcript" | "hinglish" | "analysis";
+type WorkspaceTab = "transcript" | "hinglish" | "translate" | "analysis";
+
+interface NoticeState {
+  kind: "ai_key" | "ai_demand" | "error";
+  message: string;
+}
+
+const TRANSLATION_LANGUAGES = [
+  "English",
+  "Urdu",
+  "Hindi",
+  "Arabic",
+  "Spanish",
+  "French",
+];
 
 const SETTINGS_STORAGE_KEY = "transcript-studio-settings-v1";
 
@@ -75,6 +95,7 @@ export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [settings, setSettings] = useState<GeminiSettings>(loadInitialSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [focusKeyOnOpen, setFocusKeyOnOpen] = useState(false);
 
   const [inputMode, setInputMode] = useState<InputMode>("youtube");
   const [youtubeUrl, setYoutubeUrl] = useState("");
@@ -87,12 +108,27 @@ export default function App() {
   );
   const [scenes, setScenes] = useState<Scene[]>([]);
   const [hinglishScenes, setHinglishScenes] = useState<Scene[]>([]);
+  const [targetLanguage, setTargetLanguage] = useState("English");
+  const [customLanguage, setCustomLanguage] = useState("");
+  const [translatedLanguage, setTranslatedLanguage] = useState("");
+  const [translatedScenes, setTranslatedScenes] = useState<Scene[]>([]);
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("transcript");
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<NoticeState | null>(null);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const lastAiActionRef = useRef<((overrideSettings?: GeminiSettings) => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     fetchHealth()
@@ -111,8 +147,62 @@ export default function App() {
   const keptScenes = useMemo(() => scenes.filter((s) => s.included), [scenes]);
 
   const showCopied = (label: string) => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
     setCopiedBanner(label);
-    setTimeout(() => setCopiedBanner(null), 2200);
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedBanner(null);
+      copiedTimerRef.current = null;
+    }, 2200);
+  };
+
+  const handleFailure = (err: unknown, fallbackMessage: string) => {
+    const message = err instanceof Error ? err.message : fallbackMessage;
+    const code = err instanceof ApiError ? err.code : undefined;
+    const lower = message.toLowerCase();
+
+    const isHighDemand =
+      code === "AI_HIGH_DEMAND" ||
+      lower.includes("high demand") ||
+      lower.includes("spikes in demand") ||
+      lower.includes("overloaded") ||
+      lower.includes("temporarily unavailable");
+
+    const isAiKeyOrQuota =
+      code === "AI_KEY_REQUIRED" ||
+      code === "AI_ISSUE" ||
+      lower.includes("gemini") ||
+      lower.includes("api key") ||
+      lower.includes("quota") ||
+      lower.includes("rate limit") ||
+      lower.includes("model");
+
+    setShowErrorDetails(false);
+    setNotice({
+      kind: isHighDemand ? "ai_demand" : isAiKeyOrQuota ? "ai_key" : "error",
+      message,
+    });
+  };
+
+  const openSettingsForKey = () => {
+    setFocusKeyOnOpen(true);
+    setSettingsOpen(true);
+  };
+
+  const ensureAiKeyAvailable = (activeSettings: GeminiSettings = settings): boolean => {
+    if (activeSettings.apiKey.trim() || health?.hasServerGeminiKey) {
+      return true;
+    }
+    if (health && !health.hasServerGeminiKey) {
+      setShowErrorDetails(false);
+      setNotice({
+        kind: "ai_key",
+        message: "No server Gemini key is active. Add your Gemini API key in Settings.",
+      });
+      return false;
+    }
+    return true;
   };
 
   const loadTranscriptResult = (result: TranscriptResponse) => {
@@ -120,21 +210,46 @@ export default function App() {
     setTranscriptMeta(meta);
     setScenes(nextScenes);
     setHinglishScenes([]);
+    setTranslatedScenes([]);
+    setTranslatedLanguage("");
     setAnalysis(null);
     setActiveTab("transcript");
-    setError(null);
+    setNotice(null);
+  };
+
+  const runExtractYouTube = async (overrideSettings?: GeminiSettings) => {
+    if (!youtubeUrl.trim()) return;
+    const activeSettings = overrideSettings ?? settings;
+    lastAiActionRef.current = runExtractYouTube;
+    setNotice(null);
+    setBusyAction("Checking YouTube captions & transcribing (this may take a moment for long videos)...");
+    try {
+      const result = await transcribeYouTubeUrl(youtubeUrl.trim(), activeSettings);
+      loadTranscriptResult(result);
+    } catch (err) {
+      handleFailure(err, "Failed to transcribe YouTube video.");
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleExtractYouTube = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!youtubeUrl.trim()) return;
-    setError(null);
-    setBusyAction("Checking YouTube captions & transcribing (this may take a moment for long videos)...");
+    await runExtractYouTube();
+  };
+
+  const runTranscribeFile = async (overrideSettings?: GeminiSettings) => {
+    if (!selectedFile) return;
+    const activeSettings = overrideSettings ?? settings;
+    lastAiActionRef.current = runTranscribeFile;
+    if (!ensureAiKeyAvailable(activeSettings)) return;
+    setNotice(null);
+    setBusyAction(`Uploading and transcribing "${selectedFile.name}" via Gemini...`);
     try {
-      const result = await transcribeYouTubeUrl(youtubeUrl.trim(), settings);
+      const result = await transcribeUploadedFile(selectedFile, activeSettings);
       loadTranscriptResult(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to transcribe YouTube video.");
+      handleFailure(err, "Failed to transcribe uploaded file.");
     } finally {
       setBusyAction(null);
     }
@@ -142,74 +257,110 @@ export default function App() {
 
   const handleTranscribeFile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFile) return;
-    setError(null);
-    setBusyAction(`Uploading and transcribing "${selectedFile.name}" via Gemini...`);
-    try {
-      const result = await transcribeUploadedFile(selectedFile, settings);
-      loadTranscriptResult(result);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to transcribe uploaded file.");
-    } finally {
-      setBusyAction(null);
-    }
+    await runTranscribeFile();
   };
 
   const handleParseText = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pasteBody.trim()) return;
-    setError(null);
+    setNotice(null);
     setBusyAction("Parsing script into scenes...");
     try {
       const result = await parseCustomText(pasteTitle, pasteBody);
       loadTranscriptResult(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to parse script.");
+      handleFailure(err, "Failed to parse script.");
     } finally {
       setBusyAction(null);
     }
   };
 
-
-
-  const handleConvertHinglish = async () => {
+  const handleConvertHinglish = async (overrideSettings?: GeminiSettings) => {
     if (keptScenes.length === 0) {
-      setError("Please keep at least one scene before converting to Hinglish.");
+      setNotice({ kind: "error", message: "Please keep at least one scene before converting to Hinglish." });
       return;
     }
-    setError(null);
+    const activeSettings = overrideSettings ?? settings;
+    lastAiActionRef.current = handleConvertHinglish;
+    if (!ensureAiKeyAvailable(activeSettings)) return;
+    setNotice(null);
     setBusyAction(`Converting ${keptScenes.length} kept scene(s) into Hinglish...`);
     try {
-      const res = await convertScenesToHinglish(scenes, true, settings);
+      const res = await convertScenesToHinglish(scenes, true, activeSettings);
       setHinglishScenes(res.scenes);
       setActiveTab("hinglish");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Hinglish conversion failed.");
+      handleFailure(err, "Hinglish conversion failed.");
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleAnalyze = async () => {
+  const resolvedTargetLanguage =
+    targetLanguage === "__custom__" ? customLanguage.trim() : targetLanguage;
+
+  const handleTranslate = async (overrideSettings?: GeminiSettings) => {
     if (keptScenes.length === 0) {
-      setError("Please keep at least one scene before generating Characters & Summary.");
+      setNotice({ kind: "error", message: "Please keep at least one scene before translating." });
       return;
     }
-    setError(null);
+    if (!resolvedTargetLanguage) {
+      setNotice({ kind: "error", message: "Please enter a target language to translate into." });
+      return;
+    }
+    const activeSettings = overrideSettings ?? settings;
+    lastAiActionRef.current = handleTranslate;
+    if (!ensureAiKeyAvailable(activeSettings)) return;
+    setNotice(null);
+    setBusyAction(`Translating ${keptScenes.length} kept scene(s) into ${resolvedTargetLanguage}...`);
+    try {
+      const res = await translateScenes(scenes, resolvedTargetLanguage, true, activeSettings);
+      setTranslatedScenes(res.scenes);
+      setTranslatedLanguage(res.targetLanguage);
+      setActiveTab("translate");
+    } catch (err) {
+      handleFailure(err, "Translation failed.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAnalyze = async (overrideSettings?: GeminiSettings) => {
+    if (keptScenes.length === 0) {
+      setNotice({ kind: "error", message: "Please keep at least one scene before generating Characters & Summary." });
+      return;
+    }
+    const activeSettings = overrideSettings ?? settings;
+    lastAiActionRef.current = handleAnalyze;
+    if (!ensureAiKeyAvailable(activeSettings)) return;
+    setNotice(null);
     setBusyAction(`Analyzing ${keptScenes.length} kept scene(s)...`);
     try {
-      // Sync inclusion state cleanly; prefer Hinglish text if already converted for the same scene count, else original scenes
       const result = await analyzeSelectedScenes(
         transcriptMeta?.title || "Transcript",
         scenes,
-        settings
+        activeSettings
       );
       setAnalysis(result);
       setActiveTab("analysis");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Analysis failed.");
+      handleFailure(err, "Analysis failed.");
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleSwitchToFallbackModel = async () => {
+    const nextSettings: GeminiSettings = { ...settings, model: "gemini-2.5-flash" };
+    setSettings(nextSettings);
+    if (lastAiActionRef.current) {
+      await lastAiActionRef.current(nextSettings);
+    }
+  };
+
+  const handleRetryLastAction = async () => {
+    if (lastAiActionRef.current) {
+      await lastAiActionRef.current();
     }
   };
 
@@ -218,8 +369,15 @@ export default function App() {
   };
 
   const copyMarkdown = async (content: string, label: string) => {
-    await navigator.clipboard.writeText(content);
-    showCopied(label);
+    try {
+      await navigator.clipboard.writeText(content);
+      showCopied(label);
+    } catch {
+      setNotice({
+        kind: "error",
+        message: "Clipboard access was blocked by the browser. Use Download (.md) instead.",
+      });
+    }
   };
 
   const slugTitle = (transcriptMeta?.title || "transcript")
@@ -242,11 +400,14 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setFocusKeyOnOpen(false);
+              setSettingsOpen(true);
+            }}
             className="btn-ghost text-xs"
           >
             <Settings className="h-3.5 w-3.5 text-muted" />
-            Settings
+            {settings.apiKey.trim() ? "Settings (Key set)" : "Settings"}
           </button>
         </div>
       </header>
@@ -388,15 +549,135 @@ export default function App() {
                 <span>{busyAction}</span>
               </div>
             )}
-
-            {error && (
-              <div className="mt-3 flex items-start gap-2.5 rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-critical">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
           </div>
         </section>
+
+        {notice?.kind === "ai_demand" && (
+          <div className="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 text-muted" />
+              <div className="space-y-1 text-sm">
+                <p className="font-medium text-ink">
+                  {settings.model} is currently busy due to high demand
+                </p>
+                <p className="text-xs leading-relaxed text-muted">
+                  Demand spikes on Gemini models are usually brief. You can retry in a few seconds
+                  {settings.model !== "gemini-2.5-flash"
+                    ? " or switch to gemini-2.5-flash right away."
+                    : " or switch models in Settings."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowErrorDetails((prev) => !prev)}
+                  className="text-xs text-muted underline underline-offset-2 hover:text-ink"
+                >
+                  {showErrorDetails ? "Hide details" : "Details"}
+                </button>
+                {showErrorDetails && (
+                  <p className="mt-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-xs text-muted">
+                    {notice.message}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {settings.model !== "gemini-2.5-flash" && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToFallbackModel}
+                  disabled={Boolean(busyAction)}
+                  className="btn-primary text-xs"
+                >
+                  Use gemini-2.5-flash
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleRetryLastAction}
+                disabled={Boolean(busyAction)}
+                className={settings.model !== "gemini-2.5-flash" ? "btn-ghost text-xs" : "btn-primary text-xs"}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Try Again
+              </button>
+              <button
+                type="button"
+                onClick={openSettingsForKey}
+                className="btn-ghost text-xs"
+              >
+                Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="rounded-md p-1.5 text-muted hover:bg-canvas hover:text-ink"
+                aria-label="Dismiss notice"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {notice?.kind === "ai_key" && (
+          <div className="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-ink" />
+              <div className="space-y-1 text-sm">
+                <p className="font-medium text-ink">
+                  {settings.apiKey.trim()
+                    ? "Your Gemini API key or selected model needs attention"
+                    : "Add your Gemini API key to continue without delay"}
+                </p>
+                <p className="text-xs leading-relaxed text-muted">
+                  {settings.apiKey.trim()
+                    ? "The configured key or model could not complete this request. Update your key or switch to a supported model like gemini-2.5-flash."
+                    : health?.hasServerGeminiKey
+                      ? "The shared AI service is unavailable or busy right now. Paste your free Google AI Studio key in Settings (saved only in your browser) for immediate access."
+                      : "This action uses Gemini AI (Hinglish, Translate, Summary, or audio transcription). Paste your free Google AI Studio key in Settings (saved only in your browser) to run it immediately."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowErrorDetails((prev) => !prev)}
+                  className="text-xs text-muted underline underline-offset-2 hover:text-ink"
+                >
+                  {showErrorDetails ? "Hide details" : "Details"}
+                </button>
+                {showErrorDetails && (
+                  <p className="mt-1 rounded border border-line bg-canvas px-2.5 py-1.5 text-xs text-muted">
+                    {notice.message}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={openSettingsForKey}
+                className="btn-primary text-xs"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                Add Model Key
+              </button>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="rounded-md p-1.5 text-muted hover:bg-canvas hover:text-ink"
+                aria-label="Dismiss notice"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {notice?.kind === "error" && (
+          <div className="flex items-start gap-2.5 rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-critical">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{notice.message}</span>
+          </div>
+        )}
 
         {/* Active Workspace */}
         {scenes.length > 0 && transcriptMeta && (
@@ -434,16 +715,25 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  onClick={handleConvertHinglish}
+                  onClick={() => handleConvertHinglish()}
                   disabled={Boolean(busyAction) || keptScenes.length === 0}
                   className="btn-ghost text-xs"
                 >
                   <Languages className="h-3.5 w-3.5 text-muted" />
-                  Convert to Hinglish
+                  Hinglish
                 </button>
                 <button
                   type="button"
-                  onClick={handleAnalyze}
+                  onClick={() => setActiveTab("translate")}
+                  disabled={Boolean(busyAction) || keptScenes.length === 0}
+                  className="btn-ghost text-xs"
+                >
+                  <Globe className="h-3.5 w-3.5 text-muted" />
+                  Translate
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAnalyze()}
                   disabled={Boolean(busyAction) || keptScenes.length === 0}
                   className="btn-primary text-xs"
                 >
@@ -479,6 +769,18 @@ export default function App() {
                 >
                   <Languages className="h-4 w-4" />
                   Hinglish ({hinglishScenes.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("translate")}
+                  className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-sm font-medium transition-colors ${
+                    activeTab === "translate"
+                      ? "border-ink text-ink"
+                      : "border-transparent text-muted hover:text-ink"
+                  }`}
+                >
+                  <Globe className="h-4 w-4" />
+                  Translate ({translatedScenes.length})
                 </button>
                 <button
                   type="button"
@@ -570,6 +872,47 @@ export default function App() {
                   </button>
                 </div>
               )}
+
+              {activeTab === "translate" && translatedScenes.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pb-2 sm:pb-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyMarkdown(
+                        scenesToMarkdown(
+                          `${transcriptMeta.title} (${translatedLanguage || resolvedTargetLanguage})`,
+                          translatedScenes,
+                          false
+                        ),
+                        "Translation copied"
+                      )
+                    }
+                    className="btn-ghost px-2.5 py-1 text-xs"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    Copy Translation
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadTextFile(
+                        `${slugTitle}-${(translatedLanguage || resolvedTargetLanguage || "translated")
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, "-")}.md`,
+                        scenesToMarkdown(
+                          `${transcriptMeta.title} (${translatedLanguage || resolvedTargetLanguage})`,
+                          translatedScenes,
+                          false
+                        )
+                      )
+                    }
+                    className="btn-ghost px-2.5 py-1 text-xs"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download
+                  </button>
+                </div>
+              )}
             </div>
 
             {activeTab === "transcript" && (
@@ -592,7 +935,7 @@ export default function App() {
                   <div>
                     <button
                       type="button"
-                      onClick={handleConvertHinglish}
+                      onClick={() => handleConvertHinglish()}
                       disabled={Boolean(busyAction) || keptScenes.length === 0}
                       className="btn-primary"
                     >
@@ -603,13 +946,79 @@ export default function App() {
                 </div>
               ))}
 
+            {activeTab === "translate" && (
+              <div className="space-y-4">
+                <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
+                  <div>
+                    <h3 className="font-serif text-base font-semibold text-ink">
+                      Translate Kept Scenes
+                    </h3>
+                    <p className="text-xs text-muted">
+                      Translate your <strong>{keptScenes.length}</strong> kept scenes from{" "}
+                      {transcriptMeta.detectedLanguage} into any target language.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={targetLanguage}
+                      onChange={(e) => setTargetLanguage(e.target.value)}
+                      className="field w-auto min-w-[140px] py-1.5 text-xs"
+                    >
+                      {TRANSLATION_LANGUAGES.map((lang) => (
+                        <option key={lang} value={lang}>
+                          {lang}
+                        </option>
+                      ))}
+                      <option value="__custom__">Other language...</option>
+                    </select>
+
+                    {targetLanguage === "__custom__" && (
+                      <input
+                        type="text"
+                        value={customLanguage}
+                        onChange={(e) => setCustomLanguage(e.target.value)}
+                        placeholder="e.g. Turkish, Persian"
+                        className="field w-40 py-1.5 text-xs"
+                      />
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleTranslate()}
+                      disabled={Boolean(busyAction) || keptScenes.length === 0 || !resolvedTargetLanguage}
+                      className="btn-primary text-xs"
+                    >
+                      <Globe className="h-3.5 w-3.5" />
+                      {translatedScenes.length > 0 ? "Re-translate" : "Translate"}
+                    </button>
+                  </div>
+                </div>
+
+                {translatedScenes.length > 0 ? (
+                  <SceneList
+                    scenes={translatedScenes}
+                    onChange={setTranslatedScenes}
+                    allowSelection={false}
+                  />
+                ) : (
+                  <div className="card p-8 text-center text-sm text-muted">
+                    Choose a target language above and click{" "}
+                    <strong className="font-medium text-ink">Translate</strong> to translate your{" "}
+                    <strong className="font-medium text-ink">{keptScenes.length}</strong> kept
+                    scenes.
+                  </div>
+                )}
+              </div>
+            )}
+
             {activeTab === "analysis" && (
               <AnalysisPanel
                 analysis={analysis}
                 loading={Boolean(busyAction)}
                 keptCount={keptScenes.length}
                 totalCount={scenes.length}
-                onGenerate={handleAnalyze}
+                onGenerate={() => handleAnalyze()}
                 onCopy={() =>
                   analysis &&
                   copyMarkdown(
@@ -634,8 +1043,14 @@ export default function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
-        onChange={setSettings}
+        onChange={(next) => {
+          setSettings(next);
+          if ((next.apiKey.trim() && notice?.kind === "ai_key") || (next.model !== settings.model && notice?.kind === "ai_demand")) {
+            setNotice(null);
+          }
+        }}
         hasServerKey={Boolean(health?.hasServerGeminiKey)}
+        focusKeyOnOpen={focusKeyOnOpen}
       />
     </div>
   );

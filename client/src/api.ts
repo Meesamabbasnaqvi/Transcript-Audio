@@ -12,10 +12,22 @@ function apiUrl(path: string): string {
   return `${API_BASE}${path}`;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string } & T;
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data.code);
   }
   return data;
 }
@@ -89,6 +101,26 @@ export async function convertScenesToHinglish(
     }),
   });
   return parseJsonOrThrow<{ scenes: Scene[]; rawText: string }>(res);
+}
+
+export async function translateScenes(
+  scenes: Scene[],
+  targetLanguage: string,
+  onlyIncluded: boolean,
+  settings: GeminiSettings
+): Promise<{ scenes: Scene[]; targetLanguage: string; rawText: string }> {
+  const res = await fetch(apiUrl("/api/translate"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      scenes,
+      targetLanguage,
+      onlyIncluded,
+      ...(settings.apiKey ? { apiKey: settings.apiKey } : {}),
+      ...(settings.model ? { model: settings.model } : {}),
+    }),
+  });
+  return parseJsonOrThrow<{ scenes: Scene[]; targetLanguage: string; rawText: string }>(res);
 }
 
 export async function analyzeSelectedScenes(

@@ -1,4 +1,5 @@
 import { X } from "lucide-react";
+import { useEffect, useRef } from "react";
 import type { GeminiSettings } from "../types";
 
 interface SettingsModalProps {
@@ -7,6 +8,7 @@ interface SettingsModalProps {
   settings: GeminiSettings;
   onChange: (next: GeminiSettings) => void;
   hasServerKey: boolean;
+  focusKeyOnOpen?: boolean;
 }
 
 const MODEL_OPTIONS = [
@@ -23,7 +25,16 @@ export function SettingsModal({
   settings,
   onChange,
   hasServerKey,
+  focusKeyOnOpen = false,
 }: SettingsModalProps) {
+  const keyInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (open && focusKeyOnOpen) {
+      keyInputRef.current?.focus();
+    }
+  }, [open, focusKeyOnOpen]);
+
   if (!open) return null;
 
   const isKnownOption = MODEL_OPTIONS.includes(settings.model);
@@ -46,18 +57,42 @@ export function SettingsModal({
         </div>
 
         <div className="space-y-4">
-          <div className="rounded-lg border border-line bg-canvas p-3 text-xs text-muted">
+          <div className="rounded-md border border-line bg-canvas p-3 text-xs leading-relaxed text-muted">
             {hasServerKey
-              ? "Server has GEMINI_API_KEY configured in server/.env. You can leave the key blank below or override it."
-              : "No key found in server/.env. Paste your Google AI Studio Gemini API key below (saved in your browser's localStorage) or add it to server/.env."}
+              ? "Server has a shared Gemini key configured. You can leave the field below blank or paste your own key to avoid shared rate limits."
+              : "No shared Gemini key is active on this server. Paste your free Google AI Studio key below (stored only in your browser) to unlock full access without delay."}
           </div>
 
           <div>
-            <label className="label mb-1.5 block">Gemini API Key (optional override)</label>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="label">Gemini API Key</label>
+              <div className="flex items-center gap-3">
+                {settings.apiKey && (
+                  <button
+                    type="button"
+                    onClick={() => onChange({ ...settings, apiKey: "" })}
+                    className="text-xs text-muted underline underline-offset-2 hover:text-ink"
+                  >
+                    Clear key
+                  </button>
+                )}
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs font-medium text-ink underline underline-offset-2 hover:text-muted"
+                >
+                  Get free key
+                </a>
+              </div>
+            </div>
             <input
+              ref={keyInputRef}
               type="password"
               value={settings.apiKey}
               onChange={(e) => onChange({ ...settings, apiKey: e.target.value })}
+              autoComplete="off"
+              spellCheck={false}
               placeholder="AIza..."
               className="field"
             />
@@ -88,12 +123,12 @@ export function SettingsModal({
                 type="text"
                 value={settings.model}
                 onChange={(e) => onChange({ ...settings, model: e.target.value })}
-                placeholder="Enter Gemini model ID (e.g. gemini-3.8-flash)"
+                placeholder="Enter Gemini model ID (e.g. gemini-2.5-flash)"
                 className="field mt-2"
               />
             )}
             <p className="mt-1 text-xs text-muted">
-              Recommended: <code>gemini-3.8-flash</code> (older 2.x models may only work on existing keys).
+              Recommended: <code>gemini-2.5-flash</code> or <code>gemini-3.8-flash</code>.
             </p>
           </div>
 
