@@ -8,7 +8,6 @@ import {
   FileText,
   Languages,
   Loader2,
-  PlayCircle,
   Settings,
   Sparkles,
   Upload,
@@ -20,7 +19,6 @@ import {
   analyzeSelectedScenes,
   convertScenesToHinglish,
   fetchHealth,
-  fetchSampleTranscript,
   parseCustomText,
   transcribeUploadedFile,
   transcribeYouTubeUrl,
@@ -111,7 +109,6 @@ export default function App() {
   }, [settings]);
 
   const keptScenes = useMemo(() => scenes.filter((s) => s.included), [scenes]);
-  const hasAnyKey = Boolean(settings.apiKey.trim() || health?.hasServerGeminiKey);
 
   const showCopied = (label: string) => {
     setCopiedBanner(label);
@@ -516,7 +513,7 @@ export default function App() {
                     type="button"
                     onClick={() =>
                       downloadTextFile(
-                        // `${slugTitle}-transcript.md`,
+                        `${slugTitle}-transcript.md`,
                         scenesToMarkdown(transcriptMeta.title, scenes, true)
                       )
                     }

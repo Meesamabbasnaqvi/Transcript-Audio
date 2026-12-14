@@ -6,6 +6,12 @@ import type {
   TranscriptResponse,
 } from "./types";
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
+
+function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
+
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
   if (!res.ok) {
@@ -15,17 +21,17 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
 }
 
 export async function fetchHealth(): Promise<HealthInfo> {
-  const res = await fetch("/api/health");
+  const res = await fetch(apiUrl("/api/health"));
   return parseJsonOrThrow<HealthInfo>(res);
 }
 
 export async function fetchSampleTranscript(): Promise<TranscriptResponse> {
-  const res = await fetch("/api/sample");
+  const res = await fetch(apiUrl("/api/sample"));
   return parseJsonOrThrow<TranscriptResponse>(res);
 }
 
 export async function parseCustomText(title: string, text: string): Promise<TranscriptResponse> {
-  const res = await fetch("/api/parse-text", {
+  const res = await fetch(apiUrl("/api/parse-text"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title, text }),
@@ -37,7 +43,7 @@ export async function transcribeYouTubeUrl(
   url: string,
   settings: GeminiSettings
 ): Promise<TranscriptResponse> {
-  const res = await fetch("/api/transcribe-url", {
+  const res = await fetch(apiUrl("/api/transcribe-url"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -60,7 +66,7 @@ export async function transcribeUploadedFile(
   if (settings.model) form.append("model", settings.model);
   if (settings.languageHint) form.append("languageHint", settings.languageHint);
 
-  const res = await fetch("/api/transcribe-file", {
+  const res = await fetch(apiUrl("/api/transcribe-file"), {
     method: "POST",
     body: form,
   });
@@ -72,7 +78,7 @@ export async function convertScenesToHinglish(
   onlyIncluded: boolean,
   settings: GeminiSettings
 ): Promise<{ scenes: Scene[]; rawText: string }> {
-  const res = await fetch("/api/hinglish", {
+  const res = await fetch(apiUrl("/api/hinglish"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -90,7 +96,7 @@ export async function analyzeSelectedScenes(
   scenes: Scene[],
   settings: GeminiSettings
 ): Promise<AnalysisResult> {
-  const res = await fetch("/api/analyze", {
+  const res = await fetch(apiUrl("/api/analyze"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
